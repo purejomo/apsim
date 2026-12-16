@@ -8,9 +8,11 @@
 # 페이지의 카드 배치와 이 단계의 풀 쪽 시간은 메타데이터를 만들 때(단계마다 한 번) 정한다.
 import dataclasses
 import os
+import warnings
 
 import numpy as np
 import torch
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 from vllm.v1.attention.backends.flash_attn import (FlashAttentionBackend, FlashAttentionImpl,
                                                    FlashAttentionMetadataBuilder)
@@ -56,6 +58,9 @@ class APoolMetadataBuilder(FlashAttentionMetadataBuilder):
         self.kv_bytes = 2 * kv_cache_spec.num_kv_heads * tp * kv_cache_spec.head_size * item     # b
         self.query_bytes = q_heads * kv_cache_spec.head_size * item                              # m_q
         self.flops_per_kv = 4 * q_heads * kv_cache_spec.head_size           # 질의 하나가 KV 토큰 하나에 쓰는 연산
+        self.result_bytes = self.query_bytes + 8 * q_heads                  # m_r: o + head마다 m, l (fp32)
+        # 크기는 노드 전체(x TP)로 세므로 rank마다 같은 단계를 내놓는다 -> 기록은 rank 0만 (안 그러면 TP배로 중복)
+        self.records = get_tensor_model_parallel_rank() == 0
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
@@ -76,9 +81,9 @@ class APoolMetadataBuilder(FlashAttentionMetadataBuilder):
         table = m.block_table_tensor[:R].cpu().numpy()
 
         ncards = pool.hw.nodes * pool.hw.cards_per_node
-        attend_tok, attend_flops = np.zeros(ncards), np.zeros(ncards)
+        attend_tok, attend_flops, query_card = np.zeros(ncards), np.zeros(ncards), np.zeros(ncards)
         fetch_tok, write_tok = np.zeros(ncards), np.zeros(ncards)
-        fetch_blocks, all_blocks = [], []
+        fetch_blocks, all_blocks, read_blocks, read_tok = [], [], [], []
         for i in range(R):
             ctx, n = s[i] - q[i], -(-s[i] // page)
             blocks, pages = table[i, :n], np.arange(n)
@@ -89,17 +94,28 @@ class APoolMetadataBuilder(FlashAttentionMetadataBuilder):
             all_blocks.append(blocks)
             if modes[i] == Mode.P:
                 tok = _tokens_per_page(n, page, 0, s[i])
-                attend_tok += np.bincount(cards, tok, ncards)
+                read_blocks.append(blocks); read_tok.append(tok)
+                query_card += q[i] * (np.bincount(cards, None, ncards) > 0)      # 이 요청의 질의는 자기 블록이 있는 카드로
                 attend_flops += np.bincount(cards, tok * q[i] * self.flops_per_kv, ncards)
             else:
                 write_tok += np.bincount(cards, _tokens_per_page(n, page, ctx, s[i]), ncards)
                 if modes[i] == Mode.F:
                     fetch_tok += np.bincount(cards, _tokens_per_page(n, page, 0, ctx), ncards)
                     fetch_blocks.append(blocks[:-(-ctx // page)])
+        if read_blocks:
+            attend_tok = pool.read_tokens(np.concatenate(read_blocks), np.concatenate(read_tok))
         work = LayerWork(attend_tok, attend_flops, int(q[modes == Mode.P].sum()), fetch_tok, write_tok,
-                         self.kv_bytes, self.query_bytes)
+                         self.kv_bytes, self.query_bytes, self.result_bytes, query_card)
         t = pool.time(work)
-        pool.record(work, t, self.layers, {mm.name: int((modes == mm).sum()) for mm in Mode})
+        # 카드 용량: 카드에 놓인 블록 x 블록 바이트(풀 층 전체). 넘으면 경고만 (배치를 거절하지는 않음).
+        # shortcut: vLLM이 해제한 블록도 번호가 다시 쓰일 때까지 세므로 위쪽 한계, 해제 이벤트를 받게 되면 뺄 것
+        placed = pool.page_card[pool.page_card >= 0]
+        card_gib = np.bincount(placed, None, ncards).max(initial=0) * page * self.kv_bytes * self.layers / 2**30
+        if card_gib * 2**30 > pool.hw.hbm_capacity:
+            warnings.warn(f"apsim: a pool card holds {card_gib:.1f} GiB > hbm_capacity", stacklevel=1)
+        if self.records:
+            pool.record(work, t, self.layers, {mm.name: int((modes == mm).sum()) for mm in Mode},
+                        max_card_gib=round(float(card_gib), 4))
 
         device = metadata.slot_mapping.device
         slots = metadata.slot_mapping[:metadata.num_actual_tokens].long()

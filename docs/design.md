@@ -170,7 +170,12 @@ GPU 쪽 숫자(H100 3.0 TB/s = 최대의 90%, 어텐션 490 TFLOPS)는 시간 �
 - **시간** (한 층, 모든 풀 층에서 같음):
   - P: `read = max_카드 max(토큰·b/B, 연산/Φ)`, `exchange = r + 질의 토큰·(m_q + b)/B_x`, `relay = 2·H·c` (논문 Eq. 2–4, 카드별 일로 넓힘)
   - F 가져오기, write-back (논문 범위 밖, 가정): `max(전체 바이트/(2·PCIe), 다른 노드 바이트/(2·o·Bq)) + r/2 + H·c`
-  - 셋을 더한다(겹침 없음). GPU 자체 시간은 넣지 않는다.
+  - `mode=sum`(기본): 셋을 더한다(겹침 없음). `mode=pipelined`: P = r + relay + max(read, in, out), 층 시간 = max(P, 가져오기, write-back).
+    GPU 자체 시간은 넣지 않는다.
+  - 선택(기본 끔, 켜면 논문 식에서 벗어남): `batch_share` 한 단계에서 공유 블록 읽기 한 번,
+    `full_exchange` 결과(o, m, ℓ) 반환 바이트와 다른 노드 카드의 QSFP 대역폭도 셈. 배선에 switchless 4종과 `custom` 추가.
+  - 기록: 파일 첫 줄에 설정, 단계마다 카드별 일(`work`)과 `max_card_gib`. TP>1 이면 rank 0만 기록.
+    `scripts/recalc.py` 가 기록을 GPU 없이 다시 계산한다(하드웨어 숫자·모드는 바꿔서).
 
 ---
 

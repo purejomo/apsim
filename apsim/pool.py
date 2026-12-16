@@ -9,9 +9,10 @@
 #   poison      단계가 끝나면 GPU 쪽 페이지를 NaN으로 덮음 (가져오기를 빠뜨리면 출력이 망가져 드러남)
 # 시간(timing): 단계마다 카드별 일의 양(LayerWork)으로 한 층의 시간을 낸다 (time()).
 #   P 계산      논문 Eq. 2–4: 가장 늦은 카드의 읽기/연산 + PCIe 교환(r + 질의/B_x) + hop 왕복(2Hc)
+#               full_exchange=true 면 교환에 결과(o, m, l)가 돌아오는 바이트와 QSFP 대역폭도 셈 (time() 참고)
 #   F 가져오기, write-back  (논문 범위 밖, 여기서 세운 가정) 노드의 PCIe 링크들과 QSFP 들어오는 포트 중
 #                           병목 + 한 방향 PCIe 지연(r/2) + 가장 먼 카드의 hop(Hc)
-#   셋을 차례로 더한다 (겹침 없음, 논문처럼 보수적). GPU 자체 시간은 넣지 않는다.
+#   mode=sum: 셋을 차례로 더한다 (겹침 없음, 논문처럼 보수적). mode=pipelined: 겹친다 (time() 참고). GPU 자체 시간은 넣지 않는다.
 #
 # 밖에서 넣는 설정 (vllm serve 를 띄울 때 환경변수로):
 #   APSIM_POOL  PoolHW 값과 node 를 담은 JSON 문자열 또는 JSON 파일 경로 (예: configs/pool.json)
@@ -20,7 +21,7 @@ import json
 import os
 import time as _time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 import torch
@@ -34,6 +35,9 @@ class PoolHW:
     reach: int = 32                  # N: 한 노드가 닿는 카드 수 (8, 16, 32)
     port_split: tuple = (1, 3)       # i/o: 카드 4포트 중 같은 노드 카드로 i, 다른 노드로 o
     wiring: str = "ring+cross"       # linear | ring | ring+shortcut | ring+cross | one-hop  (Fig. 2)
+                                     # | ring_22 | searched_22 | searched_13 | folded_hypercube_13 (switchless, 쌍 = 노드)
+                                     # | custom (adjacency)
+    adjacency: dict | None = None    # wiring=custom: 카드 번호 -> 이웃 카드 번호들 (양방향으로 넣음)
     stride: int = 6                  # ring+shortcut, ring+cross 가 건너뛰는 노드 수
     stripe_pages: int = 1            # 카드 하나에 연달아 놓는 페이지 수 (1: 페이지마다 다음 카드)
     hbm_bw: float = 742e9            # B: 카드 HBM 읽기 (measured, 최대 819 GB/s)
@@ -45,6 +49,9 @@ class PoolHW:
     pcie_rtt: float = 22e-6          # r: 층마다 PCIe 왕복 (derived)
     hop_cost: float = 0.5e-6         # c: hop 하나가 한 방향 경로에 더하는 시간 (swept, 0.1–10 µs)
     send_new_kv: bool = False        # 교환에 새 토큰의 K, V도 넣을지 (논문은 질의만 셈: False)
+    mode: str = "sum"                # sum: 시간을 모두 더함 (논문) | pipelined: 서로 다른 자원을 쓰는 부분은 겹침
+    batch_share: bool = False        # 한 단계에서 같은 블록을 보는 P 요청들의 질의를 묶어, 그 블록을 HBM에서 한 번만 읽음
+    full_exchange: bool = False      # 교환에 결과가 돌아오는 바이트와 QSFP 대역폭도 셈 (논문은 질의/B_x 만: False)
 
 
 def card_hops(hw: PoolHW, node: int) -> np.ndarray:
@@ -56,17 +63,37 @@ def card_hops(hw: PoolHW, node: int) -> np.ndarray:
         h[node * 2:node * 2 + 2] = 0
         return h
     a, b = (lambda k: 2 * (k % n)), (lambda k: 2 * (k % n) + 1)
-    edges = [(a(k), b(k)) for k in range(n)]            # 같은 노드의 a-b
-    last = n - 1 if hw.wiring == "linear" else n
-    edges += [(a(k), a(k + 1)) for k in range(last)]    # a 카드들의 고리 (linear 는 끊긴 사슬)
-    if hw.wiring in ("linear", "ring", "ring+cross"):
-        edges += [(b(k), b(k + 1)) for k in range(last)]
-    elif hw.wiring == "ring+shortcut":                  # b 카드는 stride 노드씩 건너뜀
-        edges += [(b(k), b(k + hw.stride)) for k in range(n)]
+    K = range(n)
+    edges = [(a(k), b(k)) for k in K]                   # 같은 노드의 a-b
+    if hw.wiring == "custom":
+        if not hw.adjacency:
+            raise ValueError("wiring custom needs adjacency")
+        edges = [(int(u), int(v)) for u, vs in hw.adjacency.items() for v in vs]
+        if not all(0 <= c < total for e in edges for c in e):
+            raise ValueError(f"adjacency: card numbers must be 0..{total - 1}")
+    elif hw.wiring in ("linear", "ring", "ring+shortcut", "ring+cross"):
+        last = n - 1 if hw.wiring == "linear" else n
+        edges += [(a(k), a(k + 1)) for k in range(last)]    # a 카드들의 고리 (linear 는 끊긴 사슬)
+        if hw.wiring == "ring+shortcut":                    # b 카드는 stride 노드씩 건너뜀
+            edges += [(b(k), b(k + hw.stride)) for k in K]
+        else:
+            edges += [(b(k), b(k + 1)) for k in range(last)]
+        if hw.wiring == "ring+cross":                       # 세 번째 포트: a_k - b_(k+stride)
+            edges += [(a(k), b(k + hw.stride)) for k in K]
+    # switchless 배선 (쌍 j = 노드 j, ^ = XOR). 쌍 8개에서 찾은 배선이라 다른 노드 수에서는 최적이 아닐 수 있다.
+    # shortcut: ring_22 의 a-b 링크 2개는 hop 만 보고 대역폭 2배는 세지 않음, QSFP를 링크별로 셀 때 넣을 것
+    elif hw.wiring == "ring_22":
+        edges += [(a(k), a(k + 1)) for k in K] + [(b(k), b(k + 1)) for k in K]
+    elif hw.wiring == "searched_22":
+        edges += [(a(k), a(k + 1)) for k in K] + [(b(k), b(k + 3)) for k in K]
+    elif hw.wiring == "searched_13":
+        edges += [(x(k), x(k + d)) for x in (a, b) for d in (1, 4) for k in K]
+    elif hw.wiring == "folded_hypercube_13":
+        if n != 8:
+            raise ValueError("folded_hypercube_13 needs nodes=8")
+        edges += [(a(k), a(k ^ d)) for d in (1, 2, 7) for k in K] + [(b(k), b(k ^ d)) for d in (4, 7, 1) for k in K]
     else:
         raise ValueError(f"wiring {hw.wiring!r}")
-    if hw.wiring == "ring+cross":                       # 세 번째 포트: a_k - b_(k+stride)
-        edges += [(a(k), b(k + hw.stride)) for k in range(n)]
     adj = [[] for _ in range(total)]
     for u, v in edges:
         adj[u].append(v); adj[v].append(u)
@@ -92,6 +119,8 @@ class LayerWork:
     write_tokens: np.ndarray         # G/F: GPU에서 카드로 내려보내는 새 KV 토큰 수
     kv_bytes: int                    # b: 토큰 하나, 층 하나의 KV 바이트
     query_bytes: int                 # m_q: 질의 토큰 하나, 층 하나의 바이트
+    result_bytes: int = 0            # m_r: 결과 토큰 하나(o + m, l), 층 하나의 바이트 (full_exchange 에서만 씀)
+    query_per_card: np.ndarray | None = None   # P: 카드마다 받는 질의 토큰 수 (그 카드의 블록을 보는 요청들의 새 토큰 합)
 
 
 @dataclass
@@ -120,14 +149,19 @@ class AttentionPool:
             pool.configure(**{k: v for k, v in values.items() if not k.startswith("_")})
         return pool
 
-    def record(self, work: "LayerWork", t: dict, layers: int, modes: dict) -> None:
-        """단계 하나를 기록한다 (메모리 + APSIM_LOG 파일). 시간은 한 층 값, step_ms 는 풀 층 전체 합."""
+    def record(self, work: "LayerWork", t: dict, layers: int, modes: dict, **extra) -> None:
+        """단계 하나를 기록한다 (메모리 + APSIM_LOG 파일). 시간은 한 층 값, step_ms 는 풀 층 전체 합.
+        파일이 비어 있으면 먼저 설정 줄({"config": ...})을 쓴다 (워밍업 뒤에 파일을 비워도 다시 들어감).
+        work 에 카드별 일을 넣어 두어 scripts/recalc.py 가 GPU 없이 시간을 다시 낼 수 있다."""
         self.log.append(dict(work=work, time=t, layers=layers, modes=modes))
         if self.log_path:
             line = dict(ts=_time.time(), node=self.node, modes=modes, layers=layers, query_tokens=work.query_tokens,
                         layer_us={k: round(v * 1e6, 3) for k, v in t.items()},
-                        step_ms={k: round(v * layers * 1e3, 4) for k, v in t.items()})
+                        step_ms={k: round(v * layers * 1e3, 4) for k, v in t.items()}, **extra,
+                        work={k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in asdict(work).items()})
             with open(self.log_path, "a") as f:
+                if f.tell() == 0:
+                    f.write(json.dumps(dict(config=asdict(self.hw), node=self.node)) + "\n")
                 f.write(json.dumps(line) + "\n")
 
     def configure(self, **kw):
@@ -136,6 +170,10 @@ class AttentionPool:
             if not hasattr(self.hw, k):
                 raise ValueError(f"PoolHW has no {k!r}")
             setattr(self.hw, k, v)
+        if self.hw.mode not in ("sum", "pipelined"):
+            raise ValueError(f"mode {self.hw.mode!r}: sum or pipelined")
+        if self.hw.cards_per_node != 2:      # 배선과 카드 번호(노드 * 2 + a|b)가 2장을 가정
+            raise ValueError("cards_per_node must be 2")
         self._hops = self._cards = None
 
     # ---- 배치: 페이지를 어느 카드에 둘지 ----
@@ -148,7 +186,10 @@ class AttentionPool:
         """이 노드가 닿는 카드 reach장, 가까운(hop이 적은) 순서."""
         if self._cards is None:
             h = self.hops()
-            self._cards = np.lexsort((np.arange(len(h)), h))[:self.hw.reach]
+            order = np.lexsort((np.arange(len(h)), h))
+            self._cards = order[h[order] >= 0][:self.hw.reach]          # 배선으로 닿지 않는 카드(-1)는 뺀다
+            if len(self._cards) < min(self.hw.reach, len(h)):          # reach > 카드 수는 전부 쓰는 것으로 (전과 같음)
+                raise ValueError(f"reach={self.hw.reach} but only {len(self._cards)} cards are connected to node {self.node}")
         return self._cards
 
     def card_of(self, blocks: np.ndarray) -> np.ndarray:
@@ -171,6 +212,15 @@ class AttentionPool:
         cards = self.cards()
         self.page_card[blocks] = cards[(pages // self.hw.stripe_pages) % len(cards)]
 
+    def read_tokens(self, blocks: np.ndarray, tokens: np.ndarray) -> np.ndarray:
+        """P 요청들이 이번 단계에 카드마다 읽는 KV 토큰 수. blocks, tokens: 요청별 (블록, 그 블록에서 읽는 토큰 수)를 이어 붙인 것."""
+        if self.hw.batch_share and len(blocks):
+            blocks, inv = np.unique(blocks, return_inverse=True)
+            shared = np.zeros(len(blocks))
+            np.maximum.at(shared, inv, tokens)       # 같은 블록은 한 번 (요청마다 읽는 길이가 다르면 긴 쪽)
+            tokens = shared
+        return np.bincount(self.card_of(blocks), tokens, self.hw.nodes * self.hw.cards_per_node).astype(float)
+
     # ---- 시간 ----
     def _move(self, tokens: np.ndarray, kv_bytes: int) -> float:
         """카드들과 GPU 노드 사이에 KV를 옮기는 시간 (가정: 노드의 두 카드 PCIe와 QSFP 들어오는 포트에 고르게)."""
@@ -191,11 +241,26 @@ class AttentionPool:
             per_card = np.maximum(w.attend_tokens * w.kv_bytes / hw.hbm_bw, w.attend_flops / hw.compute)
             t["read"] = float(per_card.max())                                           # 가장 늦은 카드
             sent = w.query_bytes + (w.kv_bytes if hw.send_new_kv else 0)
-            t["exchange"] = hw.pcie_rtt + w.query_tokens * sent / hw.pcie_query_bw
+            t_in, t_out = w.query_tokens * sent / hw.pcie_query_bw, 0.0
+            if hw.full_exchange:
+                # 결과가 돌아오는 PCIe, 그리고 다른 노드 카드와 오가는 질의·부분 결과의 QSFP (노드의 바깥 포트들에 고르게).
+                # shortcut: 부분 결과를 길에서 합치는 것(링크당 한 벌)은 세지 않음 -> 위쪽 한계, 링크별 계산을 넣을 때 고칠 것
+                per_card = w.query_tokens * (w.attend_tokens > 0) if w.query_per_card is None else w.query_per_card
+                remote = float(per_card[h > 0].sum())
+                qsfp = hw.cards_per_node * hw.port_split[1] * hw.qsfp_bw
+                t_in = max(t_in, remote * sent / qsfp)
+                t_out = max(w.query_tokens * w.result_bytes / hw.pcie_query_bw, remote * w.result_bytes / qsfp)
+            t["exchange"] = hw.pcie_rtt + t_in + t_out
             t["relay"] = 2 * float(h[w.attend_tokens > 0].max()) * hw.hop_cost
         t["fetch"] = self._move(w.fetch_tokens, w.kv_bytes)
         t["write_back"] = self._move(w.write_tokens, w.kv_bytes)
-        t["total"] = sum(t.values())
+        if hw.mode == "sum":
+            t["total"] = sum(t.values())
+        else:
+            # pipelined: P 안에서 질의 전송과 카드 읽기·연산이 겹치고 지연(PCIe 왕복, hop)만 더함.
+            #            P, F 가져오기, write-back은 서로 다른 요청·방향이라 겹침 -> 가장 느린 것
+            p = hw.pcie_rtt + t["relay"] + max(t["read"], t_in, t_out) if w.query_tokens else 0.0
+            t["total"] = max(p, t["fetch"], t["write_back"])
         return t
 
     # ---- 기능 ----
