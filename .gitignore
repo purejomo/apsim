@@ -1,0 +1,11 @@
+# 숨김 파일/폴더 전체 제외 (.gitignore 자신은 포함)
+.*
+!.gitignore
+
+# 실행 기록 (APSIM_LOG, 서버 로그)
+results/
+
+# 파이썬 빌드 부산물
+__pycache__/
+*.egg-info/
+build/

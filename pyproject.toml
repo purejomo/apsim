@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apsim"
+version = "0.0.1"
+description = "apsim: attention pool (V80) simulation as a vLLM attention backend plugin"
+requires-python = ">=3.10"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Seokhun Jeon", email = "seokhun.jeon@keti.re.kr" }]
+dependencies = []                 # torch and vllm come with the container image
+
+# vLLM loads this in every process; --attention-backend CUSTOM then selects apsim's backend
+[project.entry-points."vllm.general_plugins"]
+apsim = "apsim:vllm_plugin"
+
+[tool.setuptools.packages.find]
+include = ["apsim*"]

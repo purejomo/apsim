@@ -1,0 +1,30 @@
+# apsim 개발용 vLLM 컨테이너
+#   빌드+실행:  docker compose -f docker/compose.yaml up -d --build
+#   접속:       docker compose -f docker/compose.yaml exec apsim bash
+name: apsim
+
+services:
+  apsim:
+    build:
+      context: ..
+      pull: true                      # 빌드할 때마다 최신 vllm/vllm-openai:latest 를 받음
+      dockerfile_inline: |
+        FROM vllm/vllm-openai:latest
+        WORKDIR /workspace/apsim
+        COPY pyproject.toml README.md LICENSE ./
+        COPY apsim ./apsim
+        # editable 설치: 같은 경로에 프로젝트 폴더가 연결되므로 코드 수정은 다시 빌드 없이 반영됨
+        # (pyproject.toml 의 entry point 를 바꿨을 때만 다시 빌드)
+        RUN pip install --no-deps -e .
+    image: apsim-vllm:latest
+    container_name: apsim
+    runtime: nvidia
+    ipc: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - HF_HOME=/root/.cache/huggingface
+    volumes:
+      - ..:/workspace/apsim
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
+    entrypoint: ["sleep", "infinity"] # 이미지 기본값(vllm serve) 대신 대기만 함
+    restart: unless-stopped
