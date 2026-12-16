@@ -17,7 +17,8 @@ PROMPTS = [
     "def fibonacci(n):\n",
 ] * 4
 ENGINE = dict(gpu_memory_utilization=0.4, max_model_len=4096, kv_cache_memory_bytes=2 << 30,   # 풀 저장소가 KV만큼 더 씀
-              max_num_batched_tokens=64, max_num_seqs=16)
+              max_num_batched_tokens=64, max_num_seqs=16,
+              compilation_config={"cudagraph_mode": "PIECEWISE"})   # apsim은 어텐션을 graph 밖에서 돌림 -> 기준도 같은 모드
 
 
 def child(backend):

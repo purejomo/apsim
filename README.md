@@ -39,17 +39,54 @@ apsim/
 
 ## Setup
 
-Requirements: an NVIDIA GPU, Docker with the nvidia runtime, and models downloaded to `~/.cache/huggingface`.
+apsim is a vLLM plugin installed with `pip install -e .`; it runs wherever vLLM runs.
+It builds on vLLM's FlashAttention backend internals and is tested with **vLLM 0.35.0**; other versions may need changes.
+Models are read from the Hugging Face cache (`~/.cache/huggingface`).
 
 ```bash
 git clone https://github.com/ketiswp/apsim.git
 cd apsim
+```
+
+### Option A: dev container (Docker Compose)
+
+Needs Docker with the NVIDIA container runtime.
+
+```bash
 docker compose -f docker/compose.yaml up -d --build
 ```
 
 - Each build pulls the latest `vllm/vllm-openai:latest` and installs apsim.
 - The project folder is mounted at `/workspace/apsim` in the container, so code changes take effect without a rebuild (rebuild only after changing `pyproject.toml`).
 - The container only idles and publishes no ports. Run commands inside it with `docker compose -f docker/compose.yaml exec apsim ...`.
+
+### Option B: another vLLM container
+
+In any container that already has vLLM, mount or copy the repository and install it:
+
+```bash
+docker run --rm -it --gpus all --ipc host --entrypoint bash \
+  -v "$PWD":/workspace/apsim -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -w /workspace/apsim vllm/vllm-openai:latest
+pip install --no-deps -e .      # inside the container
+```
+
+### Option C: without Docker
+
+Needs Python 3.11–3.14 and an NVIDIA driver that supports the CUDA version of the vLLM wheel.
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate      # or: uv venv -p 3.12 .venv
+pip install vllm==0.35.0 -e .
+export VLLM_USE_FLASHINFER_SAMPLER=0               # see below
+```
+
+On first use FlashInfer compiles its sampling kernel with the system `nvcc`. If the system CUDA toolkit is older than the one PyTorch was built for (e.g. CUDA 12.4 against a CUDA 13 wheel), the build fails with `nvcc fatal: Unknown option '--compress-mode=size'`. `VLLM_USE_FLASHINFER_SAMPLER=0` uses vLLM's own sampler instead; installing a matching CUDA toolkit also works.
+
+### Running the commands below
+
+The commands in the following sections are written for Option A.
+With Option B or C, run the part after `docker compose -f docker/compose.yaml exec apsim` from the repository root, and pass environment variables with `export` (or before the command) instead of `-e`.
 
 ## Serving with the simulation
 
